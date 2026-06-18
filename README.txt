@@ -17,12 +17,3 @@
 python run.py
 python run.py --host 127.0.0.1 --port 666
 
-Справка:
-python run.py --help
-
-Тестирование:
-python -m unittest discover tests
-
-Покрытие:
-coverage run -m unittest discover tests
-coverage report
