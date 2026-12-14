@@ -2,4 +2,5 @@ class ProxyError(Exception):
     pass
 
 class InvalidRequestError(ProxyError):
-    pass
+    def __init__(self, status=400):
+        self.status = status

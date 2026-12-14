@@ -1,152 +1,171 @@
-import asyncio
+"""Async proxy orchestration, independent of the command-line interface."""
 
+import asyncio
+import hashlib
+import time
+from dataclasses import dataclass
+from http import HTTPStatus
+from typing import TextIO
+
+from .cache import ResponseCache
+from .exceptions import InvalidRequestError
+from .http import parse_request
 from .logger import get_logger
-from .tunnel import tunnel_data
+from .policy import ProxyAuth
+from .records import record
+from .tunnel import IO_TIMEOUT, close_writer, relay_connect, send, tunnel_data
 
 logger = get_logger()
 
 
-async def handle_client(client_reader: asyncio.StreamReader,client_writer: asyncio.StreamWriter):
-    client_peer = client_writer.get_extra_info("peername")
+@dataclass
+class ProxyOptions:
+    auth: ProxyAuth | None = None
+    cache: ResponseCache | None = None
+    dump: TextIO | None = None
+    audit: TextIO | None = None
+
+
+async def _reply(writer, status):
+    reason = HTTPStatus(status).phrase
+    headers = ''
+    body = (reason + '\n').encode('ascii')
+    if status == 407:
+        headers = 'Proxy-Authenticate: Basic realm="pROXY", charset="UTF-8"\r\n'
+    length = f'Content-Length: {len(body)}\r\n'
+    response = f'HTTP/1.1 {status} {reason}\r\nConnection: close\r\n{headers}{length}\r\n'
+    try:
+        await send(writer, response.encode('ascii') + body)
+    except (OSError, TimeoutError):
+        logger.debug('Could not send proxy error response', exc_info=True)
+
+
+def _record(stream, kind, **fields):
+    if stream is not None:
+        try:
+            record(stream, kind, **fields)
+        except (OSError, ValueError):
+            logger.warning('Could not write %s journal', kind)
+            logger.debug('Journal error details', exc_info=True)
+
+
+async def handle_client(client_reader, client_writer, options=None):
+    """Process one HTTP request or CONNECT tunnel and close owned streams."""
+    options = options if options is not None else ProxyOptions()
+    request = None
+    remote_writer = None
+    started = False
+    status = None
+    phase = 'request'
+    upload = download = 0
+    cache_hit = False
+    capture = None
+    cache = options.cache
+
+    def count_upload(data):
+        nonlocal upload
+        upload += len(data)
+
+    def count_download(data):
+        nonlocal started, capture, download
+        started = True
+        download += len(data)
+        if capture is not None:
+            if len(capture) + len(data) <= cache.max_response_size:
+                capture.extend(data)
+            else:
+                capture = None
 
     try:
-        header_data = await client_reader.readuntil(b"\r\n\r\n")
+        header = await asyncio.wait_for(client_reader.readuntil(b'\r\n\r\n'), IO_TIMEOUT)
+        request = parse_request(header)
+        if options.auth is not None:
+            if not options.auth.accepts(request.authorization):
+                status = 407
+                return
+            _record(options.audit, 'proxy_auth', username=options.auth.username)
 
-    except Exception as e:
-        logger.error(f"Ошибка чтения заголовков от {client_peer}: {e}")
-
-        client_writer.close()
-
-        try:
-            await client_writer.wait_closed()
-        except Exception:
-            pass
-
-        return
-
-    header_text = header_data.decode("utf-8",errors="ignore")
-
-    lines = header_text.split("\r\n")
-
-    if not lines or not lines[0]:
-        client_writer.close()
-
-        try:
-            await client_writer.wait_closed()
-        except Exception:
-            pass
-
-        return
-
-    try:
-        method, url, protocol = lines[0].split()
-
-    except ValueError:
-        logger.warning(f"Некорректный запрос от {client_peer}: {lines[0]}")
-
-        client_writer.close()
-
-        try:
-            await client_writer.wait_closed()
-        except Exception:
-            pass
-
-        return
-
-    logger.info(f"{client_peer}: {method} {url}")
-
-    if method.upper() == "CONNECT":
-
-        try:
-            host, port_str = url.split(":")
-            port = int(port_str)
-
-        except ValueError:
-            host = url
-            port = 443
-
-        try:
-            remote_reader, remote_writer = (
-                await asyncio.open_connection(host,port))
-
-            client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-
-            await client_writer.drain()
-
-            await asyncio.gather(
-                tunnel_data(client_reader,remote_writer),
-                tunnel_data(remote_reader,client_writer)
-            )
-
-        except Exception as e:
-
-            logger.error(f"Ошибка соединения с {host}:{port}: {e}")
-
-            if not client_writer.is_closing():
-                client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-
-                await client_writer.drain()
-
-            client_writer.close()
-
-            try:
-                await client_writer.wait_closed()
-            except Exception:
-                pass
-
-    else:
-
-        clean_url = url
-
-        if clean_url.startswith("http://"):
-            clean_url = clean_url[7:]
-
-        path_parts = clean_url.split("/",1)
-
-        host_port = path_parts[0]
-
-        if ":" in host_port:
-            host, port_str = host_port.split(":")
-            port = int(port_str)
-
+        outbound = b'' if request.method == 'CONNECT' else request.to_origin()
+        phase = 'upstream'
+        key = None
+        if cache is not None:
+            if request.cacheable:
+                key = hashlib.sha256(outbound).digest()
+                cached = cache.get(key)
+                if cached is not None:
+                    cache_hit = True
+                    count_download(cached)
+                    await send(client_writer, cached)
+                    return
+                capture = bytearray()
+                generation = cache.generation
+                origin_start = time.monotonic()
+            elif request.method not in {'GET', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT'}:
+                cache.clear()
+        remote_reader, remote_writer = await asyncio.wait_for(
+            asyncio.open_connection(request.host, request.port), IO_TIMEOUT,
+        )
+        if request.method == 'CONNECT':
+            started = True
+            await send(client_writer, b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            await relay_connect(client_reader, client_writer, remote_reader, remote_writer,
+                                count_upload, count_download)
         else:
-            host = host_port
-            port = 80
-
+            count_upload(outbound)
+            await send(remote_writer, outbound)
+            phase = 'request'
+            await tunnel_data(client_reader, remote_writer, count_upload, remaining=request.length)
+            phase = 'upstream'
+            await tunnel_data(remote_reader, client_writer, count_download)
+            if not started:
+                status = 502
+            if key is not None and capture is not None:
+                cache.store(key, bytes(capture), generation, time.monotonic() - origin_start)
+    except InvalidRequestError as exc:
+        status = exc.status
+    except asyncio.LimitOverrunError:
+        status = 431
+    except asyncio.IncompleteReadError as exc:
+        if exc.partial or remote_writer is not None:
+            status = 400
+    except asyncio.CancelledError:
+        status = 503
+        raise
+    except TimeoutError:
+        status = 408 if phase == 'request' else 504
+    except OSError:
+        status = 400 if phase == 'request' else 502
+        logger.debug('Proxy socket error', exc_info=True)
+    except Exception:
+        status = 500
+        logger.warning('Unexpected error while processing a proxy connection')
+        logger.debug('Proxy error details', exc_info=True)
+    finally:
         try:
-
-            remote_reader, remote_writer = (
-                await asyncio.open_connection(host,port))
-
-            remote_writer.write(header_data)
-
-            await remote_writer.drain()
-
-            await asyncio.gather(tunnel_data(client_reader,remote_writer),
-                tunnel_data(remote_reader,client_writer))
-
-        except Exception as e:
-
-            logger.error(f"Ошибка соединения с {host}:{port}: {e}")
-
-            if not client_writer.is_closing():
-
-                client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-
-                await client_writer.drain()
-
-            client_writer.close()
-
-            try:
-                await client_writer.wait_closed()
-            except Exception:
-                pass
+            if status is not None and not started and status != 503:
+                await _reply(client_writer, status)
+        finally:
+            if request is not None or status is not None:
+                _record(options.dump, 'traffic', host=request.host if request else None,
+                        port=request.port if request else None, upload=upload, download=download,
+                        cache_hit=cache_hit, outcome=str(status) if status else 'relayed')
+            if (cache is not None and request is not None
+                    and request.method not in {'GET', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT'}
+                    and remote_writer is not None):
+                cache.clear()
+            if remote_writer is not None:
+                await asyncio.gather(close_writer(remote_writer), close_writer(client_writer))
+            else:
+                await close_writer(client_writer)
 
 
-async def start_proxy(host: str,port: int):
-    server = await asyncio.start_server(handle_client,host,port)
+async def start_proxy(host: str, port: int, options=None):
+    options = options if options is not None else ProxyOptions()
 
-    logger.info(f"Прокси-сервер запущен на {host}:{port}")
+    async def on_client(reader, writer):
+        await handle_client(reader, writer, options)
 
+    server = await asyncio.start_server(on_client, host, port)
+    logger.info('Proxy listening on %s:%d', host, port)
     async with server:
         await server.serve_forever()
