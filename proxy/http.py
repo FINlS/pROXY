@@ -1,5 +1,3 @@
-"""Parse and normalize the supported subset of HTTP/1.x proxy requests."""
-
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -51,7 +49,6 @@ class Request:
         )
 
     def to_origin(self):
-        """Build origin-form headers without proxy-only fields."""
         host = f'[{self.host}]' if ':' in self.host else self.host
         authority = f'{host}:{self.port}' if self.port != 80 else host
         drop = _HOP_HEADERS | {
@@ -81,7 +78,6 @@ def parse_fields(fields):
 
 
 def parse_request(data: bytes) -> Request:
-    """Validate the request target and require unambiguous body framing."""
     try:
         line, *fields = data[:-4].decode('latin-1').split('\r\n')
         method, target, version = line.split(' ')

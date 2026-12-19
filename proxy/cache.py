@@ -1,5 +1,3 @@
-"""Bounded in-memory cache for complete, explicitly public HTTP responses."""
-
 import time
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime

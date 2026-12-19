@@ -1,5 +1,3 @@
-"""Async proxy orchestration, independent of the command-line interface."""
-
 import asyncio
 import hashlib
 import time
@@ -50,7 +48,6 @@ def _record(stream, kind, **fields):
 
 
 async def handle_client(client_reader, client_writer, options=None):
-    """Process one HTTP request or CONNECT tunnel and close owned streams."""
     options = options if options is not None else ProxyOptions()
     request = None
     remote_writer = None

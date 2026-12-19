@@ -35,11 +35,9 @@
 
 Примеры использования:
   python run.py --cache --dump traffic.jsonl
-  # Bash/Zsh: введите user:password, не записывая его в историю команд.
   read -rs PROXY_CREDENTIALS
   export PROXY_CREDENTIALS
   python run.py --auth --audit auth.jsonl --dump traffic.jsonl
-  # В другом терминале curl запросит пароль для указанного имени.
   curl --proxy http://127.0.0.1:666 --proxy-user user http://example.com/
 
 Пакетный режим (без запуска сервера и без сети):

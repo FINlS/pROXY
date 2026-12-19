@@ -1,5 +1,3 @@
-"""Private JSON Lines journals and offline aggregation of traffic metadata."""
-
 import json
 import os
 import stat
@@ -26,8 +24,6 @@ def record(stream, kind, **fields):
 
 
 class TrafficSummary:
-    """Accumulate traffic counters without retaining the original records."""
-
     def __init__(self):
         self.requests = 0
         self.upload = 0

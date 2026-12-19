@@ -1,5 +1,3 @@
-"""Host validation and proxy-only authentication."""
-
 import base64
 import binascii
 import hmac
@@ -10,7 +8,6 @@ _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
 def normalize_host(value: str) -> str:
-    """Return a canonical DNS name or IP literal, without a port."""
     if '%' not in value:
         try:
             return str(ipaddress.ip_address(value))
@@ -26,8 +23,6 @@ def normalize_host(value: str) -> str:
 
 
 class ProxyAuth:
-    """Validate Basic credentials for the proxy, never for origin sites."""
-
     def __init__(self, credentials: str):
         username, _, password = credentials.partition(':')
         if not username or not password or not credentials.isprintable():

@@ -21,7 +21,6 @@ class TestResponseCache(unittest.TestCase):
 
     def setUp(self):
         self.cache = ResponseCache(capacity=2)
-        # Replace the module reference rather than patching the shared time module.
         clock_patch = patch('proxy.cache.time')
         self.clock = clock_patch.start()
         self.addCleanup(clock_patch.stop)
